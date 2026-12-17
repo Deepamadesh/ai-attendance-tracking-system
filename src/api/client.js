@@ -72,10 +72,16 @@ export async function apiRequest(path, options = {}) {
   }
 
   const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json') ? await res.json() : await res.text();
+  const isJson = contentType.includes('application/json');
+  const data = isJson ? await res.json() : await res.text();
 
-  if (!res.ok) {
-    const msg = (data && data.error) || (typeof data === 'string' && !data.includes('<!doctype') ? data : `Request failed (${res.status})`);
+  if (!res.ok || !isJson) {
+    const target = getApiBaseUrl() || 'local backend (/api)';
+    const msg =
+      (data && data.error) ||
+      (!isJson
+        ? `Backend API not reachable at ${target}. Start python backend/app.py and enter its public URL in "Configure Backend Server URL".`
+        : `Request failed (${res.status})`);
     const err = new Error(msg);
     err.status = res.status;
     err.data = data;
