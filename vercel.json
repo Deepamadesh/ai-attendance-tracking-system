@@ -6,7 +6,6 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 30,
-      "memory": 1024,
       "excludeFiles": "{src/**,dist/**,scripts/**,backend/tests/**,package*.json,*.config.js,README.md}"
     }
   },
