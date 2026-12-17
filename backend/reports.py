@@ -1,15 +1,10 @@
-"""Attendance analytics, reporting queries, CSV export, and vector PDF generation."""
+"""Attendance analytics, reporting queries, CSV export, and pure-Python vector PDF generation."""
 
 import csv
 import io
-import os
+import zlib
 from datetime import datetime
 from typing import Any
-
-import matplotlib
-matplotlib.use("Agg")
-from matplotlib.backends.backend_pdf import FigureCanvasPdf, PdfPages
-from matplotlib.figure import Figure
 
 from db import get_connection
 
@@ -17,7 +12,7 @@ from db import get_connection
 def format_duration(seconds: int) -> str:
     seconds = max(0, int(seconds or 0))
     if seconds == 0:
-        return "—"
+        return "-"
     hrs, rem = divmod(seconds, 3600)
     mins, secs = divmod(rem, 60)
     if hrs > 0:
@@ -90,7 +85,6 @@ def build_report_data(
         unknown_count = sum(1 for r in rows if r["status"] == "Unknown")
         total_duration_sec = sum(int(r.get("duration_seconds") or 0) for r in rows)
 
-        # Subject-wise summary
         subj_map: dict[str, dict[str, Any]] = {}
         for r in rows:
             sid = r["subject_id"]
@@ -123,7 +117,6 @@ def build_report_data(
             item["duration_formatted"] = format_duration(item["duration_seconds"])
             subject_summary.append(item)
 
-        # Student-wise summary across matching records
         stu_map: dict[str, dict[str, Any]] = {}
         for r in rows:
             st_id = r["student_id"]
@@ -155,7 +148,6 @@ def build_report_data(
             item["duration_formatted"] = format_duration(item["duration_seconds"])
             student_summary.append(item)
 
-        # Class-wise summary
         cls_map: dict[str, dict[str, Any]] = {}
         for r in rows:
             cid = r["classroom_id"]
@@ -228,9 +220,9 @@ def generate_csv_bytes(report: dict[str, Any]) -> bytes:
             r.get("subject_name", ""),
             r.get("classroom_code", ""),
             r.get("period_name", ""),
-            r.get("entry_time") or "—",
-            r.get("exit_time") or "—",
-            r.get("duration_formatted", "—"),
+            r.get("entry_time") or "-",
+            r.get("exit_time") or "-",
+            r.get("duration_formatted", "-"),
             r.get("status", ""),
             r.get("confidence", 0),
             r.get("source", ""),
@@ -239,109 +231,183 @@ def generate_csv_bytes(report: dict[str, Any]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
-def generate_pdf_bytes(report: dict[str, Any], title: str = "SmartAttend Attendance Report") -> bytes:
-    """Render a clean multi-page Navy & White PDF report with KPIs, chart, and data table."""
-    buf = io.BytesIO()
-    s = report["summary"]
+# ---------------------------------------------------------------------------
+# Lightweight Pure-Python Vector PDF 1.4 Generator (Zero C-Extension Deps)
+# ---------------------------------------------------------------------------
+def _pdf_escape(text: str) -> str:
+    ascii_text = str(text or "").encode("latin-1", "replace").decode("latin-1")
+    return ascii_text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-    with PdfPages(buf) as pdf:
-        # Page 1: Header, Summary KPIs & Present/Absent Bar Chart
-        fig = Figure(figsize=(11, 8.5), facecolor="white")
-        FigureCanvasPdf(fig)
-        fig.suptitle(title, fontsize=18, fontweight="bold", color="#0A1E3D", y=0.95)
-        fig.text(
-            0.5, 0.905,
-            f"Report Type: {report['report_type'].upper()}   |   Generated: {report['generated_at']}   |   Registered Students: {s['total_registered_students']}",
-            ha="center", fontsize=10, color="#475569",
+
+def _draw_text(cmds: list[str], x: float, y: float, text: str, font: str = "F1", size: float = 10, rgb: tuple[float, float, float] = (0.04, 0.12, 0.24)) -> None:
+    cmds.append(f"BT /{font} {size:.1f} Tf {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} rg 1 0 0 1 {x:.1f} {y:.1f} Tm ({_pdf_escape(text)}) Tj ET")
+
+
+def _draw_rect(cmds: list[str], x: float, y: float, w: float, h: float, fill_rgb: tuple[float, float, float] | None = None, stroke_rgb: tuple[float, float, float] | None = None) -> None:
+    if fill_rgb is not None:
+        cmds.append(f"{fill_rgb[0]:.3f} {fill_rgb[1]:.3f} {fill_rgb[2]:.3f} rg")
+    if stroke_rgb is not None:
+        cmds.append(f"{stroke_rgb[0]:.3f} {stroke_rgb[1]:.3f} {stroke_rgb[2]:.3f} RG 0.6 w")
+    op = "B" if (fill_rgb and stroke_rgb) else ("f" if fill_rgb else "S")
+    cmds.append(f"{x:.1f} {y:.1f} {w:.1f} {h:.1f} re {op}")
+
+
+def _assemble_pdf(page_streams: list[str], width: float = 792, height: float = 612) -> bytes:
+    objects: list[bytes] = []
+    # 1: Catalog, 2: Pages, 3: F1 Helvetica, 4: F2 Helvetica-Bold
+    page_count = len(page_streams)
+    page_obj_ids = [5 + i * 2 for i in range(page_count)]
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_obj_ids)
+
+    objects.append(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n")
+    objects.append(f"2 0 obj << /Type /Pages /Kids [{kids_str}] /Count {page_count} >> endobj\n".encode("ascii"))
+    objects.append(b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n")
+    objects.append(b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj\n")
+
+    for i, stream_str in enumerate(page_streams):
+        page_id = 5 + i * 2
+        content_id = page_id + 1
+        compressed = zlib.compress(stream_str.encode("latin-1", "replace"))
+        page_obj = (
+            f"{page_id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >> endobj\n"
+        ).encode("ascii")
+        content_obj = (
+            f"{content_id} 0 obj << /Length {len(compressed)} /Filter /FlateDecode >> stream\n".encode("ascii")
+            + compressed
+            + b"\nendstream endobj\n"
         )
+        objects.append(page_obj)
+        objects.append(content_obj)
 
-        # KPI Summary Table
-        ax_kpi = fig.add_axes([0.07, 0.70, 0.86, 0.16])
-        ax_kpi.axis("off")
-        kpi_headers = ["Total Records", "Present", "Late", "Absent", "Attendance %", "Total Duration"]
-        kpi_vals = [[
-            str(s["total_records"]),
-            str(s["present"]),
-            str(s["late"]),
-            str(s["absent"]),
-            f"{s['attendance_percentage']}%",
-            s["total_duration_formatted"],
-        ]]
-        kpi_table = ax_kpi.table(cellText=kpi_vals, colLabels=kpi_headers, loc="center", cellLoc="center")
-        kpi_table.auto_set_font_size(False)
-        kpi_table.set_fontsize(11)
-        kpi_table.scale(1, 2.1)
-        for (row_idx, col_idx), cell in kpi_table.get_celld().items():
-            if row_idx == 0:
-                cell.set_facecolor("#0F294E")
-                cell.set_text_props(color="white", fontweight="bold")
-            else:
-                cell.set_facecolor("#F4F7FB")
-                cell.set_text_props(color="#0A1E3D", fontweight="bold")
-            cell.set_edgecolor("#CBD5E1")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
 
-        # Comparison Bar Chart
-        ax_chart = fig.add_axes([0.10, 0.16, 0.80, 0.45])
-        labels = ["Present", "Late", "Absent", "Unknown"]
-        values = [s["present"], s["late"], s["absent"], s["unknown"]]
-        colors = ["#0D7A5F", "#B45309", "#BA1A1A", "#64748B"]
-        bars = ax_chart.bar(labels, values, color=colors, width=0.5)
-        ax_chart.set_title("Attendance Status Distribution", fontsize=13, fontweight="bold", color="#0A1E3D", pad=12)
-        ax_chart.set_ylabel("Count", fontsize=10, color="#334155")
-        ax_chart.grid(axis="y", linestyle="--", alpha=0.35)
-        ax_chart.spines["top"].set_visible(False)
-        ax_chart.spines["right"].set_visible(False)
-        for bar in bars:
-            h = bar.get_height()
-            ax_chart.text(bar.get_x() + bar.get_width() / 2.0, h + 0.1, f"{int(h)}", ha="center", va="bottom", fontsize=10, fontweight="bold", color="#0A1E3D")
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    return bytes(out)
 
-        pdf.savefig(fig)
 
-        # Page 2+: Attendance Records Tables (22 rows per page)
-        records = report["records"]
-        chunk_size = 22
-        if not records:
-            fig2 = Figure(figsize=(11, 8.5), facecolor="white")
-            FigureCanvasPdf(fig2)
-            fig2.text(0.5, 0.5, "No attendance records matched the selected filters.", ha="center", va="center", fontsize=13, color="#475569")
-            pdf.savefig(fig2)
-        else:
-            for start in range(0, len(records), chunk_size):
-                chunk = records[start:start + chunk_size]
-                fig_tbl = Figure(figsize=(11, 8.5), facecolor="white")
-                FigureCanvasPdf(fig_tbl)
-                fig_tbl.text(0.05, 0.94, f"Detailed Attendance Records (Rows {start + 1}–{start + len(chunk)} of {len(records)})", fontsize=13, fontweight="bold", color="#0A1E3D")
-                ax_t = fig_tbl.add_axes([0.04, 0.06, 0.92, 0.84])
-                ax_t.axis("off")
+def generate_pdf_bytes(report: dict[str, Any], title: str = "SmartAttend Attendance Report") -> bytes:
+    """Render a clean multi-page Navy & White PDF report with KPIs, vector chart, and data table."""
+    s = report["summary"]
+    navy = (0.059, 0.161, 0.306)
+    light_bg = (0.957, 0.969, 0.984)
+    border = (0.796, 0.835, 0.882)
+    white = (1.0, 1.0, 1.0)
+    slate = (0.278, 0.333, 0.412)
 
-                col_labels = ["Date", "Student ID", "Name", "Subject", "Period", "Entry", "Exit", "Duration", "Status", "Conf."]
-                cell_rows = []
-                for r in chunk:
-                    cell_rows.append([
-                        r.get("date", ""),
-                        r.get("student_id", ""),
-                        (r.get("student_name", "") or "")[:20],
-                        r.get("subject_code") or r.get("subject_id", ""),
-                        r.get("period_name") or r.get("period_id", ""),
-                        r.get("entry_time") or "—",
-                        r.get("exit_time") or "—",
-                        r.get("duration_formatted", "—"),
-                        r.get("status", ""),
-                        f"{r.get('confidence', 0):.0f}%",
-                    ])
-                tbl = ax_t.table(cellText=cell_rows, colLabels=col_labels, loc="upper center", cellLoc="center")
-                tbl.auto_set_font_size(False)
-                tbl.set_fontsize(8.5)
-                tbl.scale(1, 1.55)
-                for (r_idx, _c_idx), cell in tbl.get_celld().items():
-                    if r_idx == 0:
-                        cell.set_facecolor("#0F294E")
-                        cell.set_text_props(color="white", fontweight="bold")
-                    else:
-                        cell.set_facecolor("#FFFFFF" if r_idx % 2 == 1 else "#F4F7FB")
-                        cell.set_text_props(color="#0F172A")
-                    cell.set_edgecolor("#CBD5E1")
+    page_streams: list[str] = []
 
-                pdf.savefig(fig_tbl)
+    # Page 1: Header, Summary KPIs & Attendance Bar Chart
+    c1: list[str] = []
+    _draw_rect(c1, 36, 526, 720, 56, fill_rgb=navy)
+    _draw_text(c1, 52, 558, title, font="F2", size=17, rgb=white)
+    _draw_text(
+        c1, 52, 538,
+        f"Scope: {report['report_type'].upper()}   |   Generated: {report['generated_at']}   |   Registered Students: {s['total_registered_students']}",
+        font="F1", size=9.5, rgb=(0.82, 0.89, 1.0),
+    )
 
-    return buf.getvalue()
+    kpis = [
+        ("Total Records", str(s["total_records"]), navy),
+        ("Present", str(s["present"]), (0.051, 0.478, 0.373)),
+        ("Late", str(s["late"]), (0.706, 0.325, 0.035)),
+        ("Absent", str(s["absent"]), (0.729, 0.102, 0.102)),
+        ("Attendance %", f"{s['attendance_percentage']}%", navy),
+        ("Duration", s["total_duration_formatted"], navy),
+    ]
+    box_w = 112
+    for idx, (lbl, val, col) in enumerate(kpis):
+        bx = 36 + idx * (box_w + 9.6)
+        _draw_rect(c1, bx, 444, box_w, 62, fill_rgb=light_bg, stroke_rgb=border)
+        _draw_text(c1, bx + 10, 486, lbl, font="F1", size=9, rgb=slate)
+        _draw_text(c1, bx + 10, 458, val, font="F2", size=16, rgb=col)
+
+    # Bar Chart Section
+    _draw_rect(c1, 36, 86, 720, 336, fill_rgb=white, stroke_rgb=border)
+    _draw_text(c1, 54, 396, "Attendance Status Distribution", font="F2", size=13, rgb=navy)
+
+    bar_items = [
+        ("Present", s["present"], (0.051, 0.478, 0.373)),
+        ("Late", s["late"], (0.706, 0.325, 0.035)),
+        ("Absent", s["absent"], (0.729, 0.102, 0.102)),
+        ("Unknown", s["unknown"], (0.392, 0.455, 0.545)),
+    ]
+    max_val = max(1, max(v for _, v, _ in bar_items))
+    chart_base_y = 135
+    chart_max_h = 220
+    for idx, (lbl, val, col) in enumerate(bar_items):
+        bar_x = 120 + idx * 155
+        bar_h = (val / max_val) * chart_max_h
+        if bar_h > 0:
+            _draw_rect(c1, bar_x, chart_base_y, 70, bar_h, fill_rgb=col)
+        _draw_text(c1, bar_x + 26, chart_base_y + bar_h + 8, str(val), font="F2", size=11, rgb=navy)
+        _draw_text(c1, bar_x + 14, chart_base_y - 18, lbl, font="F2", size=10, rgb=slate)
+    _draw_rect(c1, 80, chart_base_y, 630, 0.8, fill_rgb=border)
+    page_streams.append("\n".join(c1))
+
+    # Page 2+: Attendance Records Tables (20 rows per page)
+    records = report["records"]
+    chunk_size = 20
+    if not records:
+        c2: list[str] = []
+        _draw_rect(c2, 36, 526, 720, 44, fill_rgb=navy)
+        _draw_text(c2, 52, 542, "Detailed Attendance Records", font="F2", size=14, rgb=white)
+        _draw_text(c2, 230, 320, "No attendance records matched the selected filters.", font="F1", size=12, rgb=slate)
+        page_streams.append("\n".join(c2))
+    else:
+        col_specs = [
+            ("Date", 40, 62),
+            ("Student ID", 104, 78),
+            ("Name", 184, 128),
+            ("Subject", 314, 56),
+            ("Period", 372, 54),
+            ("Entry", 428, 54),
+            ("Exit", 484, 54),
+            ("Duration", 540, 62),
+            ("Status", 604, 58),
+            ("Conf.", 664, 50),
+        ]
+        for start in range(0, len(records), chunk_size):
+            chunk = records[start:start + chunk_size]
+            ct: list[str] = []
+            _draw_text(
+                ct, 36, 570,
+                f"Detailed Attendance Records (Rows {start + 1}-{start + len(chunk)} of {len(records)})",
+                font="F2", size=13, rgb=navy,
+            )
+            # Table Header
+            _draw_rect(ct, 36, 534, 720, 24, fill_rgb=navy)
+            for hdr, cx, _cw in col_specs:
+                _draw_text(ct, cx + 2, 542, hdr, font="F2", size=8.5, rgb=white)
+
+            for idx, r in enumerate(chunk):
+                ry = 510 - idx * 22
+                bg = white if idx % 2 == 0 else light_bg
+                _draw_rect(ct, 36, ry, 720, 22, fill_rgb=bg, stroke_rgb=border)
+                vals = [
+                    r.get("date", ""),
+                    r.get("student_id", ""),
+                    (r.get("student_name", "") or "")[:22],
+                    r.get("subject_code") or r.get("subject_id", ""),
+                    r.get("period_name") or r.get("period_id", ""),
+                    r.get("entry_time") or "-",
+                    r.get("exit_time") or "-",
+                    r.get("duration_formatted", "-"),
+                    r.get("status", ""),
+                    f"{r.get('confidence', 0):.0f}%",
+                ]
+                for (_hdr, cx, _cw), v in zip(col_specs, vals):
+                    _draw_text(ct, cx + 2, ry + 7, str(v), font="F1", size=8, rgb=(0.06, 0.09, 0.16))
+
+            page_streams.append("\n".join(ct))
+
+    return _assemble_pdf(page_streams)

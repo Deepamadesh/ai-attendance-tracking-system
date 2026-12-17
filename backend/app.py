@@ -20,7 +20,6 @@ from werkzeug.security import generate_password_hash
 from werkzeug.utils import secure_filename
 
 from cv_engine import (
-    BASE_DIR,
     DATASET_DIR,
     FACE_INDEX,
     SESSION_TRACKER,
@@ -31,6 +30,9 @@ from cv_engine import (
     process_video_file,
 )
 from db import (
+    BASE_DIR,
+    DB_PATH,
+    RUNTIME_DIR,
     authenticate_user,
     create_notification,
     create_session,
@@ -42,7 +44,7 @@ from reports import build_report_data, format_duration, generate_csv_bytes, gene
 
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 DIST_DIR = os.path.join(PROJECT_ROOT, "dist")
-UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+UPLOAD_DIR = os.path.join(RUNTIME_DIR, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 ALLOWED_VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
@@ -55,6 +57,13 @@ CORS(app, resources={r"/api/*": {"origins": "*"}}, allow_headers=["Content-Type"
 # Initialize/migrate DB on startup & index any saved dataset images
 init_db()
 FACE_INDEX.sync_dataset_folder()
+
+
+@app.before_request
+def ensure_runtime_db():
+    if not os.path.exists(DB_PATH):
+        init_db()
+        FACE_INDEX.invalidate()
 
 
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|timeout;5000000"
@@ -398,7 +407,7 @@ def serve_media(rel_path: str):
         if not clean.startswith(own_prefix):
             return jsonify({"error": "Forbidden"}), 403
 
-    abs_file = os.path.join(BASE_DIR, clean)
+    abs_file = os.path.join(RUNTIME_DIR, clean)
     if not os.path.isfile(abs_file):
         return jsonify({"error": "File not found"}), 404
     directory = os.path.dirname(abs_file)
@@ -730,7 +739,7 @@ def delete_student_face(student_id: str, face_id: int):
         conn.commit()
         FACE_INDEX.invalidate()
         SESSION_TRACKER.sessions.clear()
-        abs_img = os.path.join(BASE_DIR, row["image_path"])
+        abs_img = os.path.join(RUNTIME_DIR, row["image_path"])
         if os.path.isfile(abs_img):
             os.remove(abs_img)
         return jsonify({"ok": True})
@@ -750,7 +759,7 @@ def delete_all_student_faces(student_id: str):
         FACE_INDEX.invalidate()
         SESSION_TRACKER.sessions.clear()
         for r in rows:
-            abs_img = os.path.join(BASE_DIR, r["image_path"])
+            abs_img = os.path.join(RUNTIME_DIR, r["image_path"])
             if os.path.isfile(abs_img):
                 try:
                     os.remove(abs_img)
@@ -1421,7 +1430,7 @@ def reset_session_data():
         for r in unk_rows:
             rel = r["snapshot_path"] or ""
             if rel:
-                abs_p = os.path.join(BASE_DIR, rel)
+                abs_p = os.path.join(RUNTIME_DIR, rel)
                 if os.path.isfile(abs_p):
                     try:
                         os.remove(abs_p)
@@ -1687,7 +1696,7 @@ def clear_unknown_faces():
         for r in rows:
             rel = r["snapshot_path"] or ""
             if rel:
-                abs_p = os.path.join(BASE_DIR, rel)
+                abs_p = os.path.join(RUNTIME_DIR, rel)
                 if os.path.isfile(abs_p):
                     try:
                         os.remove(abs_p)

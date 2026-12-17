@@ -13,10 +13,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from db import BASE_DIR, create_notification, get_connection
+from db import RUNTIME_DIR, create_notification, get_connection
 
-DATASET_DIR = os.path.join(BASE_DIR, "dataset")
-SNAPSHOTS_DIR = os.path.join(BASE_DIR, "snapshots")
+DATASET_DIR = os.path.join(RUNTIME_DIR, "dataset")
+SNAPSHOTS_DIR = os.path.join(RUNTIME_DIR, "snapshots")
 os.makedirs(DATASET_DIR, exist_ok=True)
 os.makedirs(SNAPSHOTS_DIR, exist_ok=True)
 
@@ -470,7 +470,7 @@ def enroll_student_face_frames(student_id: str, frames_bgr: list[np.ndarray]) ->
             saved += 1
             filename = f"{student_id}_{existing_count}_{uuid.uuid4().hex[:6]}.jpg"
             rel_path = os.path.join("dataset", student_id, filename).replace("\\", "/")
-            abs_path = os.path.join(BASE_DIR, rel_path)
+            abs_path = os.path.join(RUNTIME_DIR, rel_path)
             resized_save = cv2.resize(face_crop, (200, 200), interpolation=cv2.INTER_AREA)
             cv2.imwrite(abs_path, resized_save)
 
@@ -782,7 +782,7 @@ class AttendanceSessionTracker:
                             rel_snap = os.path.join("snapshots", snap_name).replace("\\", "/")
                             face_bgr = frame_bgr[max(0, y):y + h, max(0, x):x + w]
                             if face_bgr.size > 0:
-                                cv2.imwrite(os.path.join(BASE_DIR, rel_snap), cv2.resize(face_bgr, (180, 180)))
+                                cv2.imwrite(os.path.join(RUNTIME_DIR, rel_snap), cv2.resize(face_bgr, (180, 180)))
                             conn.execute(
                                 """INSERT INTO unknown_faces
                                    (date, detected_at, subject_id, classroom_id, period_id, camera_label, snapshot_path, confidence, track_id, source)

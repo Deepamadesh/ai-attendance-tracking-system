@@ -82,7 +82,9 @@ class SmartAttendSystemTest(unittest.TestCase):
         # Redirect dataset & snapshots to temp dir for clean tests
         cv_engine.DATASET_DIR = os.path.join(TMP_DIR, "dataset")
         cv_engine.SNAPSHOTS_DIR = os.path.join(TMP_DIR, "snapshots")
-        cv_engine.BASE_DIR = TMP_DIR
+        cv_engine.RUNTIME_DIR = TMP_DIR
+        db.RUNTIME_DIR = TMP_DIR
+        flask_app_module.RUNTIME_DIR = TMP_DIR
         os.makedirs(cv_engine.DATASET_DIR, exist_ok=True)
         os.makedirs(cv_engine.SNAPSHOTS_DIR, exist_ok=True)
         flask_app_module.UPLOAD_DIR = os.path.join(TMP_DIR, "uploads")

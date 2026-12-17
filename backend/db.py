@@ -4,15 +4,21 @@ import os
 import sqlite3
 from datetime import datetime, timedelta
 import secrets
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("SMARTATTEND_DB_PATH", os.path.join(BASE_DIR, "attendance.db"))
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+RUNTIME_DIR = os.environ.get("SMARTATTEND_RUNTIME_DIR") or ("/tmp/smartattend" if IS_VERCEL else BASE_DIR)
+os.makedirs(RUNTIME_DIR, exist_ok=True)
+DB_PATH = os.environ.get("SMARTATTEND_DB_PATH", os.path.join(RUNTIME_DIR, "attendance.db"))
 
 
 def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     """Return a SQLite connection with foreign keys, busy timeout, and Row factory enabled."""
-    conn = sqlite3.connect(db_path or DB_PATH, timeout=20.0, check_same_thread=False)
+    target = db_path or DB_PATH
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    conn = sqlite3.connect(target, timeout=20.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 15000")
@@ -381,8 +387,16 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
         )
 
 
+_TOKEN_SERIALIZER = URLSafeTimedSerializer(
+    os.environ.get("SMARTATTEND_SECRET_KEY", "smartattend-2026-hmac-session-key"),
+    salt="smartattend-auth",
+)
+
+
 def create_session(conn: sqlite3.Connection, user_id: int, role: str, hours: int = 12) -> str:
-    token = secrets.token_urlsafe(32)
+    row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    username = row["username"] if row else ""
+    token = _TOKEN_SERIALIZER.dumps({"uid": user_id, "uname": username, "role": role, "nonce": secrets.token_hex(6)})
     now = datetime.now()
     expires = now + timedelta(hours=hours)
     conn.execute(
@@ -416,13 +430,24 @@ def get_user_by_token(conn: sqlite3.Connection, token: str):
            WHERE s.token = ? AND u.is_active = 1""",
         (token,),
     ).fetchone()
-    if not row:
+    if row:
+        if datetime.fromisoformat(row["expires_at"]) < datetime.now():
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+            return None
+        return dict(row)
+
+    # Stateless HMAC verification fallback for multi-instance serverless environments (e.g. Vercel)
+    try:
+        payload = _TOKEN_SERIALIZER.loads(token, max_age=43200)
+    except (BadSignature, SignatureExpired):
         return None
-    if datetime.fromisoformat(row["expires_at"]) < datetime.now():
-        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
-        conn.commit()
-        return None
-    return dict(row)
+    user_row = conn.execute(
+        """SELECT id, username, role, full_name, email, department, student_id, faculty_id, admin_id
+           FROM users WHERE username = ? AND role = ? AND is_active = 1""",
+        (payload.get("uname", ""), payload.get("role", "")),
+    ).fetchone()
+    return dict(user_row) if user_row else None
 
 
 def create_notification(
