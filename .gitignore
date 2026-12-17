@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+.vercel/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local environment files
+.env
+.env.local
+.env.*.local
+
+# Runtime database, sessions, face data & uploads (auto-initialized on startup)
+backend/attendance.db
+*.db-wal
+*.db-shm
+backend/dataset/*
+!backend/dataset/.gitkeep
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/snapshots/*
+!backend/snapshots/.gitkeep
+backend/exports/*
+!backend/exports/.gitkeep
+
+# Logs & OS files
+npm-debug.log*
+.DS_Store
+Thumbs.db
