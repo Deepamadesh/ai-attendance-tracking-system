@@ -2,7 +2,6 @@
 
 import csv
 import io
-import ipaddress
 import os
 import re
 import socket
@@ -1220,23 +1219,19 @@ def test_rtsp_connection():
     host = str(merged.get("host")).strip()
     port = _safe_port(merged.get("port"), 554)
 
-    if IS_VERCEL:
-        try:
-            is_priv = ipaddress.ip_address(host).is_private
-        except ValueError:
-            is_priv = host.endswith(".local") or host == "localhost"
-        if is_priv:
+    reachable, sock_err = _check_tcp_reachable(host, port, timeout=3.0)
+    if not reachable:
+        if IS_VERCEL:
             return jsonify({
                 "ok": False,
                 "reachable": False,
                 "error": (
-                    f"Private campus IP {host}:{port} cannot be reached from the Vercel cloud server. "
-                    "Use Browser Webcam or Upload Video/Image here on Vercel, or run 'python backend/app.py' locally on your college CCTV LAN/VPN."
+                    f"Cannot reach campus camera {host}:{port} from Vercel cloud server ({sock_err}). "
+                    "College CCTV cameras on 172.33.15.x are internal to campus LAN/VPN — "
+                    "run 'python backend/app.py' locally on your college network to connect RTSP cameras, "
+                    "or use Browser Webcam / Upload Video here on Vercel."
                 ),
             }), 200
-
-    reachable, sock_err = _check_tcp_reachable(host, port, timeout=3.0)
-    if not reachable:
         return jsonify({
             "ok": False,
             "reachable": False,
