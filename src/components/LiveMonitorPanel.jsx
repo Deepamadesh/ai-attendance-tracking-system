@@ -233,7 +233,7 @@ export default function LiveMonitorPanel({
     setStatusMessage('');
     if (camMode === 'server' || camMode === 'rtsp') {
       try {
-        await apiRequest('/api/cv/server-camera/start', {
+        const res = await apiRequest('/api/cv/server-camera/start', {
           method: 'POST',
           body: JSON.stringify({
             mode: camMode === 'rtsp' ? 'rtsp' : 'usb',
@@ -244,6 +244,10 @@ export default function LiveMonitorPanel({
             period_id: periodId,
           }),
         });
+        if (!res.ok) {
+          setCamError(res.error || 'Unable to start camera stream.');
+          return;
+        }
         setCamActive(true);
         loopTimerRef.current = setInterval(async () => {
           try {

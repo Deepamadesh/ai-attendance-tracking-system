@@ -381,9 +381,16 @@ def _seed_defaults(conn: sqlite3.Connection) -> None:
                (stream_key, name, role_type, protocol, host, port, stream_path, username, password, enabled, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 1, ?)""",
             [
-                ("entry", "Entry Camera", "ENTRY", "rtsp://", "172.33.15.181", 554, "/stream1", now),
-                ("exit", "Exit Camera", "EXIT", "rtsp://", "172.33.15.182", 554, "/stream1", now),
+                ("entry", "Entry Camera", "ENTRY", "rtsp://", "172.33.15.101", 554, "/stream1", now),
+                ("exit", "Exit Camera", "EXIT", "rtsp://", "172.33.15.102", 554, "/stream1", now),
             ],
+        )
+    else:
+        conn.execute(
+            "UPDATE camera_streams SET host = '172.33.15.101' WHERE stream_key = 'entry' AND host = '172.33.15.181'"
+        )
+        conn.execute(
+            "UPDATE camera_streams SET host = '172.33.15.102' WHERE stream_key = 'exit' AND host = '172.33.15.182'"
         )
 
 

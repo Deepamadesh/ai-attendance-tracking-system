@@ -32,6 +32,7 @@ from cv_engine import (
 from db import (
     BASE_DIR,
     DB_PATH,
+    IS_VERCEL,
     RUNTIME_DIR,
     authenticate_user,
     create_notification,
@@ -71,12 +72,20 @@ os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|timeout;500000
 # ---------------------------------------------------------------------------
 # Server-side OpenCV VideoCapture manager (USB & Dual College RTSP Cameras)
 # ---------------------------------------------------------------------------
+def _safe_port(raw: Any, default: int = 554) -> int:
+    try:
+        val = int(raw)
+        return val if 1 <= val <= 65535 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def build_stream_url(cfg: dict[str, Any]) -> str:
     proto = str(cfg.get("protocol") or "rtsp://").strip()
     if proto not in ("rtsp://", "rtsps://", "http://", "https://"):
         proto = "rtsp://"
     host = str(cfg.get("host") or "").strip()
-    port = int(cfg.get("port") or 554)
+    port = _safe_port(cfg.get("port"), 554)
     path = str(cfg.get("stream_path") or "/stream1").strip()
     if path and not path.startswith("/"):
         path = "/" + path
@@ -137,6 +146,23 @@ class ServerCameraManager:
                 key = item["key"]
                 label = item["label"]
                 src = item["source"]
+                if isinstance(src, str) and item.get("host") and item.get("port"):
+                    reachable, sock_err = _check_tcp_reachable(item["host"], _safe_port(item["port"], 554), timeout=2.5)
+                    if not reachable:
+                        errors.append(f"{label} ({item.get('display_url', src)}) unreachable: {sock_err}")
+                        self._channels[key] = {
+                            "key": key,
+                            "label": label,
+                            "connected": False,
+                            "error": f"Cannot reach {item['host']}:{item['port']} ({sock_err})",
+                            "annotated_image": "",
+                            "detections": [],
+                            "alerts": [],
+                            "faces_detected": 0,
+                            "frame_luminance": None,
+                            "poor_lighting": False,
+                        }
+                        continue
                 cap = _open_capture(src)
                 if not cap.isOpened():
                     cap.release()
@@ -1141,7 +1167,7 @@ def save_camera_configs():
             proto = str(cfg.get("protocol") or "rtsp://").strip()
             if proto not in ("rtsp://", "rtsps://", "http://", "https://"):
                 return jsonify({"error": f"Unsupported protocol '{proto}'"}), 400
-            port = int(cfg.get("port") or 554)
+            port = _safe_port(cfg.get("port"), 554)
             path = str(cfg.get("stream_path") or "/stream1").strip()
             if path and not path.startswith("/"):
                 path = "/" + path
@@ -1191,7 +1217,7 @@ def test_rtsp_connection():
     url = build_stream_url(merged)
     display_url = build_stream_url({**merged, "username": "", "password": ""})
     host = str(merged.get("host")).strip()
-    port = int(merged.get("port") or 554)
+    port = _safe_port(merged.get("port"), 554)
 
     reachable, sock_err = _check_tcp_reachable(host, port, timeout=3.0)
     if not reachable:
@@ -1232,6 +1258,15 @@ def cv_server_cam_start():
         return jsonify({"error": err}), 400
 
     mode = str(data.get("mode") or "usb").strip()
+    if IS_VERCEL:
+        return jsonify({
+            "ok": False,
+            "error": (
+                "Server-side USB/RTSP background streams cannot run on cloud serverless hosting. "
+                "Use Browser Webcam or Upload Video/Image on Vercel, or run 'python backend/app.py' locally on the campus LAN."
+            ),
+        }), 200
+
     sources = []
 
     if mode == "rtsp":
@@ -1252,13 +1287,18 @@ def cv_server_cam_start():
             sources.append({
                 "key": cfg["stream_key"],
                 "label": f"{cfg['role_type']}-{cfg['host']}",
+                "host": str(cfg.get("host") or "").strip(),
+                "port": _safe_port(cfg.get("port"), 554),
                 "source": build_stream_url(cfg),
                 "display_url": build_stream_url({**cfg, "username": "", "password": ""}),
             })
         if not sources:
-            return jsonify({"ok": False, "error": "No RTSP cameras enabled"}), 400
+            return jsonify({"ok": False, "error": "No RTSP cameras enabled"}), 200
     else:
-        cam_index = int(data.get("camera_index") or 0)
+        try:
+            cam_index = int(data.get("camera_index") or 0)
+        except (TypeError, ValueError):
+            cam_index = 0
         sources.append({
             "key": "usb",
             "label": f"CAM-{data['classroom_id']}",
@@ -1267,7 +1307,7 @@ def cv_server_cam_start():
         })
 
     res = SERVER_CAMERA.start_streams(sources, data["subject_id"], data["classroom_id"], data["period_id"], g.user["full_name"], mode=mode)
-    return jsonify(res), (200 if res["ok"] else 503)
+    return jsonify(res), 200
 
 
 @app.route("/api/cv/server-camera/stop", methods=["POST"])

@@ -299,6 +299,8 @@ class SmartAttendSystemTest(unittest.TestCase):
         cams = r_cams.get_json()["cameras"]
         self.assertIn("entry", cams)
         self.assertIn("exit", cams)
+        self.assertEqual(cams["entry"]["host"], "172.33.15.101")
+        self.assertEqual(cams["exit"]["host"], "172.33.15.102")
         self.assertEqual(cams["entry"]["port"], 554)
         self.assertEqual(cams["entry"]["stream_path"], "/stream1")
 
