@@ -732,11 +732,9 @@ def register_student_faces(student_id: str):
 
     if request.files:
         for file_obj in request.files.getlist("images"):
-            ext = os.path.splitext(file_obj.filename or "")[1].lower()
-            if ext and ext not in ALLOWED_IMAGE_EXTS:
-                continue
             raw = file_obj.read()
-            import numpy as np
+            if not raw:
+                continue
             arr = np.frombuffer(raw, dtype=np.uint8)
             img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
             if img is not None:
