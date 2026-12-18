@@ -178,7 +178,7 @@ def _unsharp_enhance(gray: np.ndarray) -> np.ndarray:
 
 
 def extract_face_embeddings(face_gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Extract normalized full-face and upper-face HOG + LBP embeddings."""
+    """Extract normalized full-face and upper-face HOG + Spatial LBP + intensity structure embeddings."""
     aligned = cv2.resize(face_gray, (128, 128), interpolation=cv2.INTER_CUBIC)
     aligned, _ = normalize_lighting(aligned)
     aligned = cv2.bilateralFilter(aligned, d=5, sigmaColor=25, sigmaSpace=25)
@@ -186,12 +186,16 @@ def extract_face_embeddings(face_gray: np.ndarray) -> tuple[np.ndarray, np.ndarr
 
     hog_full = _l2_normalize(HOG_FULL.compute(aligned).ravel())
     lbp_full = _compute_lbp_histogram(aligned, grid_x=8, grid_y=8)
-    full_emb = _l2_normalize(np.concatenate([0.55 * hog_full, 0.45 * lbp_full]))
+    struct_full = cv2.resize(aligned, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+    struct_full = _l2_normalize(struct_full - np.mean(struct_full))
+    full_emb = _l2_normalize(np.concatenate([0.45 * hog_full, 0.35 * lbp_full, 0.20 * struct_full]))
 
     upper_crop = aligned[:64, :]
     hog_upper = _l2_normalize(HOG_UPPER.compute(upper_crop).ravel())
     lbp_upper = _compute_lbp_histogram(upper_crop, grid_x=8, grid_y=4)
-    upper_emb = _l2_normalize(np.concatenate([0.55 * hog_upper, 0.45 * lbp_upper]))
+    struct_up = cv2.resize(upper_crop, (24, 12), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+    struct_up = _l2_normalize(struct_up - np.mean(struct_up))
+    upper_emb = _l2_normalize(np.concatenate([0.45 * hog_upper, 0.35 * lbp_upper, 0.20 * struct_up]))
     return full_emb, upper_emb
 
 
@@ -255,6 +259,8 @@ class FaceRecognitionIndex:
         self.upper_by_student: dict[str, np.ndarray] = {}
         self.mean_full: np.ndarray | None = None
         self.mean_upper: np.ndarray | None = None
+        self.weight_full: np.ndarray | None = None
+        self.weight_upper: np.ndarray | None = None
         self.centered_full_by_student: dict[str, np.ndarray] = {}
         self.centered_upper_by_student: dict[str, np.ndarray] = {}
 
@@ -344,31 +350,38 @@ class FaceRecognitionIndex:
             self.full_by_student = {sid: np.vstack(vecs) for sid, vecs in grouped_full.items() if vecs}
             self.upper_by_student = {sid: np.vstack(vecs) for sid, vecs in grouped_upper.items() if vecs}
 
-            # Mean-center embeddings when >= 5 distinct students are enrolled so the
-            # common average-face structure cancels out and real outsiders reject cleanly.
+            # Mean-center and inverse-sqrt-variance whiten embeddings when >= 5 distinct
+            # students are enrolled so the shared average-face structure cancels out.
             if len(self.full_by_student) >= 5:
                 all_full = np.vstack(list(self.full_by_student.values()))
                 self.mean_full = _l2_normalize(np.mean(all_full, axis=0))
+                std_full = np.maximum(np.std(all_full - self.mean_full, axis=0), 1e-4)
+                self.weight_full = (1.0 / np.sqrt(std_full)).astype(np.float32)
                 self.centered_full_by_student = {}
                 for sid, mat in self.full_by_student.items():
-                    c = mat - self.mean_full
+                    c = (mat - self.mean_full) * self.weight_full
                     norms = np.linalg.norm(c, axis=1, keepdims=True)
                     self.centered_full_by_student[sid] = c / np.maximum(norms, 1e-8)
 
                 if self.upper_by_student:
                     all_up = np.vstack(list(self.upper_by_student.values()))
                     self.mean_upper = _l2_normalize(np.mean(all_up, axis=0))
+                    std_up = np.maximum(np.std(all_up - self.mean_upper, axis=0), 1e-4)
+                    self.weight_upper = (1.0 / np.sqrt(std_up)).astype(np.float32)
                     self.centered_upper_by_student = {}
                     for sid, mat in self.upper_by_student.items():
-                        c = mat - self.mean_upper
+                        c = (mat - self.mean_upper) * self.weight_upper
                         norms = np.linalg.norm(c, axis=1, keepdims=True)
                         self.centered_upper_by_student[sid] = c / np.maximum(norms, 1e-8)
                 else:
                     self.mean_upper = None
+                    self.weight_upper = None
                     self.centered_upper_by_student = {}
             else:
                 self.mean_full = None
                 self.mean_upper = None
+                self.weight_full = None
+                self.weight_upper = None
                 self.centered_full_by_student = {}
                 self.centered_upper_by_student = {}
 
@@ -397,7 +410,7 @@ class FaceRecognitionIndex:
                 "low_confidence": False,
             }
 
-        use_centered = self.mean_full is not None and len(self.centered_full_by_student) >= 5
+        use_centered = self.mean_full is not None and self.weight_full is not None and len(self.centered_full_by_student) >= 5
         full_gallery = self.centered_full_by_student if use_centered else self.full_by_student
         upper_gallery = self.centered_upper_by_student if (use_centered and self.mean_upper is not None) else self.upper_by_student
 
@@ -408,8 +421,10 @@ class FaceRecognitionIndex:
         if use_centered:
             variants = [
                 (
-                    _l2_normalize(vf - self.mean_full),
-                    _l2_normalize(vu - self.mean_upper) if self.mean_upper is not None else vu,
+                    _l2_normalize((vf - self.mean_full) * self.weight_full),
+                    _l2_normalize((vu - self.mean_upper) * self.weight_upper)
+                    if (self.mean_upper is not None and self.weight_upper is not None)
+                    else vu,
                 )
                 for vf, vu in raw_variants
             ]
@@ -423,13 +438,13 @@ class FaceRecognitionIndex:
                 full_sims = mat @ v_full
                 top_k = min(2, len(full_sims))
                 top_sorted = np.sort(full_sims)[-top_k:]
-                full_score = float(0.65 * top_sorted[-1] + 0.35 * np.mean(top_sorted))
+                full_score = float(0.90 * top_sorted[-1] + 0.10 * np.mean(top_sorted))
 
                 if is_obstructed and sid in upper_gallery:
                     up_sims = upper_gallery[sid] @ v_upper
                     up_k = min(2, len(up_sims))
                     up_sorted = np.sort(up_sims)[-up_k:]
-                    upper_score = float(0.65 * up_sorted[-1] + 0.35 * np.mean(up_sorted))
+                    upper_score = float(0.90 * up_sorted[-1] + 0.10 * np.mean(up_sorted))
                     combined = 0.35 * full_score + 0.65 * upper_score
                 else:
                     combined = full_score
@@ -445,11 +460,11 @@ class FaceRecognitionIndex:
         margin = best_score - second_score
 
         if use_centered:
-            eff_threshold = 0.48 if is_obstructed else 0.50
-            is_ambiguous = len(scores) > 1 and margin < 0.08 and best_score < 0.65
+            eff_threshold = 0.49 if is_obstructed else 0.53
+            is_ambiguous = len(scores) > 1 and margin < 0.06 and best_score < 0.66
             matched = best_score >= eff_threshold and not is_ambiguous
-            confidence_pct = round(max(0.0, min(99.9, (0.30 + max(0.0, best_score) * 0.70) * 100.0)), 1)
-            low_confidence = (0.42 <= best_score < eff_threshold) or (matched and best_score < 0.56)
+            confidence_pct = round(max(0.0, min(99.9, (0.28 + max(0.0, best_score) * 0.72) * 100.0)), 1)
+            low_confidence = (0.45 <= best_score < eff_threshold) or (matched and best_score < 0.58)
         else:
             eff_threshold = 0.60 if is_obstructed else threshold
             is_ambiguous = len(scores) > 1 and margin < 0.012 and best_score < 0.78
