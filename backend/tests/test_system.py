@@ -112,10 +112,10 @@ class SmartAttendSystemTest(unittest.TestCase):
         fac_tok = self.login("fac001", "Faculty@123", "faculty")
         stu_tok = self.login("911125104001", "Student@123", "student")
 
-        # 40 original students preserved
+        # 25 official roster students preserved (17 CSE-A, 8 CSE-B)
         r_stu = self.client.get("/api/students", headers={"Authorization": f"Bearer {admin_tok}"})
         self.assertEqual(r_stu.status_code, 200)
-        self.assertEqual(r_stu.get_json()["total"], 40)
+        self.assertEqual(r_stu.get_json()["total"], 25)
 
         # Student cannot access admin/faculty routes
         r_forbidden = self.client.get("/api/students", headers={"Authorization": f"Bearer {stu_tok}"})
@@ -135,8 +135,8 @@ class SmartAttendSystemTest(unittest.TestCase):
         res_del = self.client.delete("/api/students/911125104999", headers=hdr)
         self.assertEqual(res_del.status_code, 200)
 
-        # Confirm still 40 students and 7 periods ending at 16:25
-        self.assertEqual(self.client.get("/api/students", headers=hdr).get_json()["total"], 40)
+        # Confirm still 25 students and 7 periods ending at 16:25
+        self.assertEqual(self.client.get("/api/students", headers=hdr).get_json()["total"], 25)
         periods = self.client.get("/api/periods", headers=hdr).get_json()["periods"]
         self.assertEqual(len(periods), 7)
         self.assertEqual(periods[-1]["end_time"], "16:25")
@@ -287,11 +287,11 @@ class SmartAttendSystemTest(unittest.TestCase):
         self.assertEqual(r_clr_unk.status_code, 200)
         self.assertEqual(len(self.client.get("/api/unknown-faces", headers=ahdr).get_json()["unknown_faces"]), 0)
 
-        # Reset session fresh -> clears attendance logs while preserving all 40 students
+        # Reset session fresh -> clears attendance logs while preserving all 25 students
         r_reset = self.client.post("/api/system/reset-session", headers=ahdr)
         self.assertEqual(r_reset.status_code, 200)
         self.assertEqual(len(self.client.get("/api/attendance", headers=ahdr).get_json()["attendance"]), 0)
-        self.assertEqual(self.client.get("/api/students", headers=ahdr).get_json()["total"], 40)
+        self.assertEqual(self.client.get("/api/students", headers=ahdr).get_json()["total"], 25)
 
         # College RTSP camera config defaults & update check
         r_cams = self.client.get("/api/cameras/config", headers=ahdr)

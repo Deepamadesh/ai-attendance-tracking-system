@@ -19,6 +19,7 @@ from flask_cors import CORS
 from werkzeug.security import generate_password_hash
 from werkzeug.utils import secure_filename
 
+from blob_store import blob_enabled, download_media, pull_db, push_db, upload_runtime_media
 from cv_engine import (
     DATASET_DIR,
     FACE_INDEX,
@@ -56,15 +57,55 @@ app.config["MAX_CONTENT_LENGTH"] = 250 * 1024 * 1024  # 250 MB max video upload
 CORS(app, resources={r"/api/*": {"origins": "*"}}, allow_headers=["Content-Type", "Authorization"], supports_credentials=True)
 
 # Initialize/migrate DB on startup & index any saved dataset images
-init_db()
+if blob_enabled():
+    _synced, _ = pull_db(DB_PATH, force=True)
+    if not _synced:
+        init_db()
+        push_db(DB_PATH, force=True)
+else:
+    init_db()
 FACE_INDEX.sync_dataset_folder()
 
 
 @app.before_request
 def ensure_runtime_db():
-    if not os.path.exists(DB_PATH):
+    if not request.path.startswith("/api/") or request.path.startswith("/api/media/"):
+        return
+    if blob_enabled():
+        is_write = request.method in ("POST", "PUT", "DELETE", "PATCH")
+        synced, updated = pull_db(DB_PATH, force=is_write)
+        if not synced:
+            init_db()
+            push_db(DB_PATH, force=True)
+            FACE_INDEX.invalidate()
+        elif updated:
+            FACE_INDEX.invalidate()
+    elif not os.path.exists(DB_PATH):
         init_db()
         FACE_INDEX.invalidate()
+
+
+@app.after_request
+def sync_runtime_db(response):
+    if (
+        blob_enabled()
+        and request.path.startswith("/api/")
+        and request.method in ("POST", "PUT", "DELETE", "PATCH")
+        and response.status_code < 400
+        and request.path not in (
+            "/api/auth/login",
+            "/api/auth/logout",
+            "/api/cv/rtsp/test",
+            "/api/cv/server-camera/start",
+            "/api/cv/server-camera/stop",
+        )
+    ):
+        try:
+            push_db(DB_PATH)
+            upload_runtime_media(RUNTIME_DIR)
+        except Exception as exc:
+            app.logger.warning("Vercel Blob sync failed: %s", exc)
+    return response
 
 
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|timeout;5000000"
@@ -438,6 +479,8 @@ def serve_media(rel_path: str):
         fallback_file = os.path.join(BASE_DIR, clean)
         if os.path.isfile(fallback_file):
             abs_file = fallback_file
+        elif blob_enabled() and download_media(clean, abs_file):
+            pass
         else:
             return jsonify({"error": "File not found"}), 404
     directory = os.path.dirname(abs_file)

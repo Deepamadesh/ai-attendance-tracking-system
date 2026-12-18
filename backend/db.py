@@ -45,7 +45,7 @@ def init_db(db_path: str | None = None) -> None:
 
     conn = get_connection(target_path)
     try:
-        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute(f"PRAGMA journal_mode = {'DELETE' if IS_VERCEL else 'WAL'}")
         # Preserve original students table if it already exists, or create it.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS students (
