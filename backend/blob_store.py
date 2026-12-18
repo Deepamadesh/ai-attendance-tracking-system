@@ -82,7 +82,11 @@ def pull_db(db_path: str = DB_PATH, force: bool = False, timeout: float = 10.0) 
     if not base_url:
         return False, False
 
-    headers = {"Authorization": f"Bearer {_token()}"}
+    headers = {
+        "Authorization": f"Bearer {_token()}",
+        "Cache-Control": "no-cache, no-store",
+        "Pragma": "no-cache",
+    }
     if os.path.exists(db_path) and _STATE["db_etag"]:
         headers["If-None-Match"] = _STATE["db_etag"]
 
@@ -178,7 +182,11 @@ def download_media(rel_path: str, dest_path: str) -> bool:
     clean = rel_path.lstrip("/")
     req = urllib.request.Request(
         f"{base_url}/{BLOB_PREFIX}/{clean}",
-        headers={"Authorization": f"Bearer {_token()}"},
+        headers={
+            "Authorization": f"Bearer {_token()}",
+            "Cache-Control": "no-cache, no-store",
+            "Pragma": "no-cache",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=10.0) as resp:
