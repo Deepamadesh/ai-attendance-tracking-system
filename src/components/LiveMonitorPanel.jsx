@@ -632,15 +632,15 @@ export default function LiveMonitorPanel({
         )}
 
         {camError && (
-          <div className="rounded-lg bg-red-50 border border-red-200 px-4 py-2.5 text-[13px] text-red-800 flex items-center gap-2">
-            <span className="material-symbols-outlined text-[18px]">error</span>
-            {camError}
+          <div className="rounded-lg bg-red-50 border border-red-200 px-3.5 py-2.5 text-[13px] text-red-800 flex items-start gap-2.5">
+            <span className="material-symbols-outlined text-[18px] shrink-0 mt-0.5">error</span>
+            <span className="min-w-0 break-words">{camError}</span>
           </div>
         )}
         {videoError && (
-          <div className="rounded-lg bg-red-50 border border-red-200 px-4 py-2.5 text-[13px] text-red-800 flex items-center gap-2">
-            <span className="material-symbols-outlined text-[18px]">error</span>
-            {videoError}
+          <div className="rounded-lg bg-red-50 border border-red-200 px-3.5 py-2.5 text-[13px] text-red-800 flex items-start gap-2.5">
+            <span className="material-symbols-outlined text-[18px] shrink-0 mt-0.5">error</span>
+            <span className="min-w-0 break-words">{videoError}</span>
           </div>
         )}
         {statusMessage && (
