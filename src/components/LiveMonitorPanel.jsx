@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { apiRequest, mediaUrl } from '../api/client';
+import { apiRequest, getStoredToken, mediaUrl } from '../api/client';
 
 export default function LiveMonitorPanel({
   subjects = [],
@@ -25,6 +25,7 @@ export default function LiveMonitorPanel({
   const [rtspChannels, setRtspChannels] = useState({});
   const [rtspConfigOpen, setRtspConfigOpen] = useState(false);
   const [rtspTesting, setRtspTesting] = useState('');
+  const [localBridgeUrl, setLocalBridgeUrl] = useState('');
   const [rtspCameras, setRtspCameras] = useState({
     entry: { name: 'Entry Camera', protocol: 'rtsp://', host: '172.33.15.101', port: 554, stream_path: '/stream1', username: '', password: '', enabled: true },
     exit: { name: 'Exit Camera', protocol: 'rtsp://', host: '172.33.15.102', port: 554, stream_path: '/stream1', username: '', password: '', enabled: true },
@@ -43,6 +44,7 @@ export default function LiveMonitorPanel({
   const captureCanvasRef = useRef(null);
   const streamRef = useRef(null);
   const loopTimerRef = useRef(null);
+  const bridgeBusyRef = useRef(false);
 
   useEffect(() => {
     if (initialSubjectId) setSubjectId(initialSubjectId);
@@ -96,8 +98,30 @@ export default function LiveMonitorPanel({
     }
   };
 
+  const detectLocalBridge = async () => {
+    if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+      setLocalBridgeUrl('');
+      return '';
+    }
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1400);
+      const r = await fetch('http://127.0.0.1:5000/api/health', { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (r.ok) {
+        setLocalBridgeUrl('http://127.0.0.1:5000');
+        return 'http://127.0.0.1:5000';
+      }
+    } catch {
+      // local bridge not running
+    }
+    setLocalBridgeUrl('');
+    return '';
+  };
+
   useEffect(() => {
     loadAuxData();
+    detectLocalBridge();
     apiRequest('/api/cameras/config')
       .then((res) => {
         if (res?.cameras?.entry || res?.cameras?.exit) {
@@ -203,20 +227,36 @@ export default function LiveMonitorPanel({
     }
   };
 
+  const bridgePost = async (baseUrl, path, payload) => {
+    const token = getStoredToken();
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    return res.json();
+  };
+
   const testRtspCamera = async (key) => {
     setCamError('');
     setStatusMessage('');
     setRtspTesting(key);
     try {
-      const res = await apiRequest('/api/cv/rtsp/test', {
-        method: 'POST',
-        body: JSON.stringify({ stream_key: key, ...rtspCameras[key] }),
-      });
+      const bridge = localBridgeUrl || (await detectLocalBridge());
+      const res = bridge
+        ? await bridgePost(bridge, '/api/cv/rtsp/test', { stream_key: key, ...rtspCameras[key] })
+        : await apiRequest('/api/cv/rtsp/test', {
+            method: 'POST',
+            body: JSON.stringify({ stream_key: key, ...rtspCameras[key] }),
+          });
       if (!res.ok) {
         setCamError(res.error || `Could not connect to ${rtspCameras[key].host}`);
         return;
       }
-      setStatusMessage(`${rtspCameras[key].name} connected (${res.url} · ${res.resolution}).`);
+      setStatusMessage(`${rtspCameras[key].name} connected${bridge ? ' via Campus Bridge' : ''} (${res.url} · ${res.resolution}).`);
       setRtspChannels((prev) => ({
         ...prev,
         [key]: { key, label: rtspCameras[key].name, connected: true, annotated_image: res.preview_image },
@@ -232,6 +272,70 @@ export default function LiveMonitorPanel({
     setCamError('');
     setStatusMessage('');
     if (camMode === 'server' || camMode === 'rtsp') {
+      const bridge = camMode === 'rtsp' ? (localBridgeUrl || (await detectLocalBridge())) : '';
+      if (camMode === 'rtsp' && bridge) {
+        const enabledKeys = ['entry', 'exit'].filter((k) => rtspCameras[k]?.enabled);
+        if (!enabledKeys.length) {
+          setCamError('Enable at least one RTSP camera first.');
+          return;
+        }
+        setCamActive(true);
+        setStatusMessage(`Streaming live RTSP via Campus Bridge (${bridge}) → saving attendance to cloud database.`);
+        const tickBridge = async () => {
+          if (bridgeBusyRef.current) return;
+          bridgeBusyRef.current = true;
+          try {
+            const combinedDets = [];
+            for (const key of enabledKeys) {
+              const cam = rtspCameras[key];
+              const grab = await bridgePost(bridge, '/api/cv/rtsp/grab', { stream_key: key, ...cam });
+              if (!grab.ok || !grab.frame) {
+                setRtspChannels((prev) => ({
+                  ...prev,
+                  [key]: { key, label: cam.name, connected: false, error: grab.error || `No frame from ${cam.host}` },
+                }));
+                continue;
+              }
+              const processed = await apiRequest('/api/cv/process-frame', {
+                method: 'POST',
+                body: JSON.stringify({
+                  frame: grab.frame,
+                  subject_id: subjectId,
+                  classroom_id: classroomId,
+                  period_id: periodId,
+                  camera_label: `${key.toUpperCase()}-${cam.host}`,
+                  draw_annotations: true,
+                }),
+              });
+              combinedDets.push(...(processed.detections || []));
+              setRtspChannels((prev) => ({
+                ...prev,
+                [key]: {
+                  key,
+                  label: cam.name,
+                  connected: true,
+                  error: '',
+                  annotated_image: processed.annotated_image,
+                  detections: processed.detections || [],
+                },
+              }));
+              setLuminance(processed.frame_luminance ?? null);
+              setPoorLighting(Boolean(processed.poor_lighting));
+            }
+            setDetections(combinedDets);
+            loadAuxData();
+            if (onAttendanceUpdated) onAttendanceUpdated();
+          } catch (err) {
+            setCamError(err.message);
+          } finally {
+            bridgeBusyRef.current = false;
+          }
+        };
+        tickBridge();
+        loopTimerRef.current = setInterval(tickBridge, 900);
+        return;
+      }
+
       try {
         const res = await apiRequest('/api/cv/server-camera/start', {
           method: 'POST',
@@ -566,6 +670,20 @@ export default function LiveMonitorPanel({
                 <p className="text-[11px] text-slate-500">
                   Configured for Entry (172.33.15.101:554/stream1) &amp; Exit (172.33.15.102:554/stream1).
                 </p>
+                {window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1' && (
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold ${localBridgeUrl ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
+                      {localBridgeUrl ? 'Campus Bridge Active (127.0.0.1:5000)' : 'Campus Bridge Offline — start local python backend/app.py to stream RTSP here'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={detectLocalBridge}
+                      className="text-[11px] font-semibold text-[#0F294E] underline"
+                    >
+                      Re-check Bridge
+                    </button>
+                  </div>
+                )}
               </div>
               <button
                 type="button"

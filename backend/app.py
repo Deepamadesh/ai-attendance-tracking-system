@@ -54,7 +54,12 @@ ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 app = Flask(__name__, static_folder=DIST_DIR if os.path.isdir(DIST_DIR) else None, static_url_path="/")
 app.config["MAX_CONTENT_LENGTH"] = 250 * 1024 * 1024  # 250 MB max video upload
-CORS(app, resources={r"/api/*": {"origins": "*"}}, allow_headers=["Content-Type", "Authorization"], supports_credentials=True)
+CORS(
+    app,
+    resources={r"/api/*": {"origins": "*"}},
+    allow_headers=["Content-Type", "Authorization", "Access-Control-Request-Private-Network"],
+    supports_credentials=True,
+)
 
 # Initialize/migrate DB on startup & index any saved dataset images
 if blob_enabled():
@@ -69,6 +74,8 @@ FACE_INDEX.sync_dataset_folder()
 
 @app.before_request
 def ensure_runtime_db():
+    if request.method == "OPTIONS":
+        return make_response("", 204)
     if not request.path.startswith("/api/") or request.path.startswith("/api/media/"):
         return
     if blob_enabled():
@@ -87,6 +94,15 @@ def ensure_runtime_db():
 
 @app.after_request
 def sync_runtime_db(response):
+    origin = request.headers.get("Origin")
+    if origin:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, Access-Control-Request-Private-Network"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+
     if (
         blob_enabled()
         and request.path.startswith("/api/")
@@ -96,6 +112,7 @@ def sync_runtime_db(response):
             "/api/auth/login",
             "/api/auth/logout",
             "/api/cv/rtsp/test",
+            "/api/cv/rtsp/grab",
             "/api/cv/server-camera/start",
             "/api/cv/server-camera/stop",
         )
@@ -108,7 +125,7 @@ def sync_runtime_db(response):
     return response
 
 
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|timeout;5000000"
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
 
 # ---------------------------------------------------------------------------
 # Server-side OpenCV VideoCapture manager (USB & Dual College RTSP Cameras)
@@ -147,16 +164,38 @@ def _check_tcp_reachable(host: str, port: int, timeout: float = 3.0) -> tuple[bo
 def _open_capture(source: int | str) -> cv2.VideoCapture:
     if isinstance(source, int):
         return cv2.VideoCapture(source)
-    for opts in ("rtsp_transport;tcp|timeout;5000000", "rtsp_transport;udp|timeout;5000000", ""):
+    for opts in ("rtsp_transport;tcp", "rtsp_transport;udp", ""):
         if opts:
             os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = opts
         else:
             os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
         cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
         if cap.isOpened():
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
             return cap
         cap.release()
     return cv2.VideoCapture(source)
+
+
+def _read_first_frame(cap: cv2.VideoCapture, attempts: int = 20) -> tuple[bool, np.ndarray | None]:
+    """Read until the first complete keyframe arrives (important for H.265/HEVC RTSP streams)."""
+    for _ in range(attempts):
+        ok, frame = cap.read()
+        if ok and frame is not None and frame.size > 0:
+            return True, frame
+        time.sleep(0.05)
+    return False, None
+
+
+def _downscale_frame(frame: np.ndarray, max_width: int = 1280) -> np.ndarray:
+    h, w = frame.shape[:2]
+    if w <= max_width:
+        return frame
+    new_h = max(1, int(round(h * (max_width / float(w)))))
+    return cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_AREA)
 
 
 class ServerCameraManager:
@@ -274,6 +313,7 @@ class ServerCameraManager:
             if not ok or frame is None:
                 time.sleep(0.25)
                 continue
+            frame = _downscale_frame(frame, max_width=1280)
             res = SESSION_TRACKER.process_frame(
                 frame,
                 subject_id=subject_id,
@@ -1291,18 +1331,69 @@ def test_rtsp_connection():
     try:
         if not cap.isOpened():
             return jsonify({"ok": False, "reachable": True, "error": f"TCP port {port} on {host} is open, but RTSP stream {display_url} failed to initialize. Verify stream path (e.g. /stream1) or camera auth."}), 200
-        ok, frame = cap.read()
+        ok, frame = _read_first_frame(cap, attempts=20)
         if not ok or frame is None:
             return jsonify({"ok": False, "reachable": True, "error": f"Stream opened ({display_url}) but returned no video frame. Verify stream path or codec."}), 200
         h, w = frame.shape[:2]
+        preview = _downscale_frame(frame, max_width=1280)
         return jsonify({
             "ok": True,
             "url": display_url,
             "resolution": f"{w}x{h}",
-            "preview_image": encode_image_base64(frame, quality=75),
+            "preview_image": encode_image_base64(preview, quality=78),
         })
     finally:
         cap.release()
+
+
+_BRIDGE_CAPS: dict[str, tuple[str, cv2.VideoCapture]] = {}
+_BRIDGE_LOCK = threading.Lock()
+
+
+@app.route("/api/cv/rtsp/grab", methods=["POST"])
+@require_auth(roles=("admin", "faculty"))
+def grab_rtsp_frame():
+    """Grab a single live frame from an RTSP stream (used by Vercel Campus Bridge)."""
+    data = request.get_json(silent=True) or {}
+    key = str(data.get("stream_key") or "entry")
+    host = str(data.get("host") or "").strip()
+    if not host:
+        return jsonify({"ok": False, "error": "Camera IP/hostname is required"}), 400
+    url = build_stream_url({
+        "protocol": data.get("protocol") or "rtsp://",
+        "host": host,
+        "port": _safe_port(data.get("port"), 554),
+        "stream_path": data.get("stream_path") or "/stream1",
+        "username": data.get("username") or "",
+        "password": data.get("password") or "",
+    })
+    with _BRIDGE_LOCK:
+        cached = _BRIDGE_CAPS.get(key)
+        if cached and cached[0] != url:
+            try:
+                cached[1].release()
+            except Exception:
+                pass
+            _BRIDGE_CAPS.pop(key, None)
+            cached = None
+        if cached is None:
+            cap = _open_capture(url)
+            if not cap.isOpened():
+                cap.release()
+                return jsonify({"ok": False, "error": f"Unable to open RTSP stream {url}"}), 200
+            _BRIDGE_CAPS[key] = (url, cap)
+        else:
+            cap = cached[1]
+        ok, frame = _read_first_frame(cap, attempts=6)
+        if not ok or frame is None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+            _BRIDGE_CAPS.pop(key, None)
+            return jsonify({"ok": False, "error": f"No frame received from {url}"}), 200
+    scaled = _downscale_frame(frame, max_width=1280)
+    return jsonify({"ok": True, "frame": encode_image_base64(scaled, quality=85)})
 
 
 @app.route("/api/cv/server-camera/start", methods=["POST"])
