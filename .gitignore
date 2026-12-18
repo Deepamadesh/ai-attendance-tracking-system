@@ -20,8 +20,6 @@ venv/
 backend/attendance.db
 *.db-wal
 *.db-shm
-backend/dataset/*
-!backend/dataset/.gitkeep
 backend/uploads/*
 !backend/uploads/.gitkeep
 backend/snapshots/*

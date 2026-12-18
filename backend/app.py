@@ -435,7 +435,11 @@ def serve_media(rel_path: str):
 
     abs_file = os.path.join(RUNTIME_DIR, clean)
     if not os.path.isfile(abs_file):
-        return jsonify({"error": "File not found"}), 404
+        fallback_file = os.path.join(BASE_DIR, clean)
+        if os.path.isfile(fallback_file):
+            abs_file = fallback_file
+        else:
+            return jsonify({"error": "File not found"}), 404
     directory = os.path.dirname(abs_file)
     filename = os.path.basename(abs_file)
     return send_from_directory(directory, filename)
